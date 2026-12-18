@@ -101,6 +101,7 @@ function freshDb() {
     weights: {},  // { 'YYYY-MM-DD': kg }
     foods: [],    // [{ name, kcal, p, c, f, uses, last }]
     plan: { last: -1, lastDate: '' }, // 분할 순환 위치
+    routines: [], // 내 루틴 [{ id, name, items: [{ exId, sets }] }]
   };
 }
 
@@ -111,6 +112,10 @@ const nonNeg = (v, d = 0) => { const n = num(v); return n != null && n >= 0 ? n 
 const str = (v, max = 60) => String(v ?? '').slice(0, max);
 const fieldStr = (v) => { const n = num(v); return n == null ? '' : String(n); };
 const unitOf = (v) => (v === 'lb' ? 'lb' : 'kg');
+const clampSets = (v) => Math.min(10, Math.max(1, Math.round(num(v) ?? 3)));
+const MAX_ROUTINES = 50;
+/** 루틴 항목 정리: 같은 종목 중복 제거 + 세트 수 범위(1–10) */
+const uniqItems = (items) => { const seen = new Set(); return items.filter((it) => !seen.has(it.exId) && seen.add(it.exId)).map((it) => ({ exId: it.exId, sets: clampSets(it.sets) })); };
 
 function normalizeDb(raw) {
   const base = freshDb();
@@ -155,6 +160,14 @@ function normalizeDb(raw) {
     foods: listOf(raw.foods).filter((f) => f && f.name)
       .map((f) => ({ name: str(f.name), kcal: nonNeg(f.kcal), p: nonNeg(f.p), c: nonNeg(f.c), f: nonNeg(f.f), uses: nonNeg(f.uses), last: nonNeg(f.last) })),
     plan: { last: Math.round(num(obj(raw.plan).last) ?? -1), lastDate: DATE_RE.test(obj(raw.plan).lastDate) ? raw.plan.lastDate : '' },
+    routines: (() => {
+      const seen = new Set();
+      return listOf(raw.routines).filter((r) => r && typeof r === 'object' && typeof r.name === 'string' && r.name.trim())
+        .slice(0, MAX_ROUTINES).map((r) => {
+          let id = safeId(r.id); if (seen.has(id)) id = uid(); seen.add(id);
+          return { id, name: str(r.name.trim(), 40), items: uniqItems(listOf(r.items).filter((it) => it && exIds.has(it.exId))) };
+        });
+    })(),
   };
 }
 
@@ -184,7 +197,7 @@ window.addEventListener('pagehide', () => save(true));
 document.addEventListener('visibilitychange', () => { if (document.hidden) save(true); });
 
 let db = loadDb();
-const ui = { date: todayKey(), tab: 'workout', statEx: null };
+const ui = { date: todayKey(), tab: 'workout', statEx: null, editing: false, sel: new Set() };
 
 /* ---------------- domain: strength ---------------- */
 const exById = (id) => db.exercises.find((e) => e.id === id);
@@ -310,6 +323,7 @@ function toast(msg) {
 const sheet = $('#sheet');
 function openSheet(html, onReady) {
   sheet.onclick = (e) => { if (e.target === sheet) closeSheet(); }; // 이전 시트의 핸들러 제거
+  sheet.oncancel = null; // Esc / 안드로이드 뒤로가기
   sheet.innerHTML = `<div class="sheet-inner"><div class="sheet-grip"></div>${html}</div>`;
   if (!sheet.open) sheet.showModal();
   onReady && onReady(sheet);
@@ -353,7 +367,7 @@ $('#dateLabel').onclick = () => {
 };
 
 document.querySelectorAll('.tabbar button').forEach((b) => {
-  b.onclick = () => { ui.tab = b.dataset.tab; render(); window.scrollTo(0, 0); };
+  b.onclick = () => { ui.tab = b.dataset.tab; ui.editing = false; render(); window.scrollTo(0, 0); };
 });
 
 function render() {
@@ -490,10 +504,50 @@ function splitRecommendCard() {
   </section>`;
 }
 
+function myRoutinesCard() {
+  if (!db.routines.length) {
+    return `<button class="card list-card" data-act="routine-new">
+      <span><b>＋ 나만의 루틴 만들기</b><span class="muted small">자주 하는 종목·세트 구성을 저장해 두고 한 번에 불러와요</span></span><span class="chev">›</span></button>`;
+  }
+  return `<section class="card">
+    <div class="row between"><span class="eyebrow accent">내 루틴</span><button class="link" data-act="routines">관리</button></div>
+    ${db.routines.map((r) => { const m = routineMeta(r); return `<button class="routine-row" data-act="routine-load" data-id="${r.id}">
+      <span class="grow"><b>${esc(r.name)}</b><span class="muted small">${m.n}종목 · ${m.sets}세트 · ${esc(m.names)}</span></span><span class="go">시작</span></button>`; }).join('')}
+  </section>`;
+}
+
+function renderWorkoutEdit(view, list) {
+  for (const id of [...ui.sel]) if (!list.some((en) => en.id === id)) ui.sel.delete(id);
+  const n = ui.sel.size;
+  view.innerHTML = `<div class="card edit-bar">
+      <label class="check"><input type="checkbox" id="selAll" ${n === list.length ? 'checked' : ''}><span>전체 선택</span></label>
+      <span class="muted small grow" id="selCount">${n}개 선택됨</span>
+      <button class="btn sm" data-act="edit-done">완료</button>
+    </div>
+    ${list.map((en, i) => {
+      const ex = exById(en.exId);
+      const done = en.sets.filter((x) => x.done).length;
+      const on = ui.sel.has(en.id);
+      return `<div class="card sel-item ${on ? 'on' : ''}">
+        <label class="check grow"><input type="checkbox" data-sel="${en.id}" ${on ? 'checked' : ''}>
+          <span class="grow"><b>${esc(ex?.name || '(삭제된 운동)')}</b><span class="muted small">${esc(ex?.cat || '')} · ${done}/${en.sets.length}세트 완료</span></span></label>
+        <button class="icon-btn sm" data-act="move" data-en="${en.id}" data-d="-1" aria-label="${esc(ex?.name || '')} 위로" ${i === 0 ? 'disabled' : ''}>▲</button>
+        <button class="icon-btn sm" data-act="move" data-en="${en.id}" data-d="1" aria-label="${esc(ex?.name || '')} 아래로" ${i === list.length - 1 ? 'disabled' : ''}>▼</button>
+      </div>`;
+    }).join('')}
+    <div class="edit-actions">
+      <button class="btn plain" data-act="sel-routine" ${n ? '' : 'disabled'}>📋 루틴으로 저장</button>
+      <button class="btn danger-fill" data-act="sel-del" ${n ? '' : 'disabled'}>🗑 삭제${n ? ` (${n})` : ''}</button>
+    </div>`;
+}
+
 function renderWorkout(view) {
   const list = db.workouts[ui.date] || [];
+  if (ui.editing && ui.editKey === ui.date && list.length) return renderWorkoutEdit(view, list);
+  ui.editing = false; ui.sel.clear();
   let html = '';
   if (!list.length) {
+    html += myRoutinesCard();
     html += splitRecommendCard();
     const lastDay = lastWorkoutDay(ui.date);
     if (lastDay) {
@@ -502,9 +556,11 @@ function renderWorkout(view) {
         <span><b>↺ 지난 루틴 불러오기</b><span class="muted small">${esc(shortKey(lastDay))} · ${esc(names)}</span></span><span class="chev">›</span></button>`;
     }
   } else {
-    html = heroHtml(list) + list.map(exerciseCard).join('');
+    html = heroHtml(list)
+      + `<div class="list-head"><span>종목 ${list.length}개</span><button class="link" data-act="edit-mode">☑ 선택 · 편집</button></div>`
+      + list.map(exerciseCard).join('');
   }
-  html += `<div class="grid2 actions"><button class="btn" data-act="add-ex">+ 운동 추가</button><button class="btn plain" data-act="split-pick">📋 분할 루틴</button></div>`;
+  html += `<div class="grid2 actions"><button class="btn" data-act="add-ex">+ 운동 추가</button><button class="btn plain" data-act="routines">📋 루틴</button></div>`;
   view.innerHTML = html;
 }
 
@@ -543,10 +599,11 @@ function openSplitPicker() {
           <span class="muted small">${items.map((x) => `${esc(x.ex.name)} ${x.sets}`).join(' · ')}</span></button>`;
       }).join('');
   };
-  openSheet(`<h2>분할 루틴</h2>
-    <div class="chips wrap" id="spProg">${Object.entries(PROGRAMS).map(([k, p]) => `<button class="chip ${k === key ? 'on' : ''}" data-prog="${k}">${esc(p.name)}</button>`).join('')}</div>
+  openSheet(`<h2>루틴</h2>${routineTabs('split')}
+    <div class="chips wrap" id="spProg" style="margin-top:12px">${Object.entries(PROGRAMS).map(([k, p]) => `<button class="chip ${k === key ? 'on' : ''}" data-prog="${k}">${esc(p.name)}</button>`).join('')}</div>
     <div id="spDays"></div>`, (s) => {
     draw(s);
+    bindRoutineTabs(s);
     s.onclick = (e) => {
       if (e.target === s) return closeSheet();
       const pb = e.target.closest('[data-prog]');
@@ -561,6 +618,156 @@ function openSplitPicker() {
       startSplitDay(Number(d.dataset.day));
     };
   });
+}
+
+/* ---------------- 내 루틴: 만들기 · 편집 · 불러오기 ---------------- */
+function routineMeta(r) {
+  const items = r.items.filter((it) => exById(it.exId));
+  return { n: items.length, sets: items.reduce((a, it) => a + it.sets, 0), names: items.map((it) => exById(it.exId).name).join(', ') };
+}
+const routineTabs = (cur) => seg('rtab', [['mine', '내 루틴'], ['split', '추천 분할']], cur);
+function bindRoutineTabs(s) { bindSeg(s, 'rtab', (v) => (v === 'mine' ? openRoutines() : openSplitPicker())); }
+
+const dayWord = () => (ui.date === todayKey() ? '오늘' : shortKey(ui.date));
+
+function loadRoutine(id) {
+  const r = db.routines.find((x) => x.id === id);
+  if (!r) return;
+  if (!r.items.some((it) => exById(it.exId))) return toast('루틴에 종목이 없어요 · 편집에서 추가하세요');
+  const list = (db.workouts[ui.date] ||= []);
+  let added = 0;
+  for (const it of r.items) {
+    if (!exById(it.exId) || list.some((en) => en.exId === it.exId)) continue; // 이미 있는 종목은 건너뜀
+    list.push(newEntry(it.exId, it.sets)); added++;
+  }
+  if (!list.length) delete db.workouts[ui.date];
+  save(); closeSheet(); render();
+  toast(added ? `'${r.name}' 루틴을 불러왔어요` : '이미 모든 종목이 추가돼 있어요');
+}
+
+function openRoutines() {
+  const today = db.workouts[ui.date] || [];
+  openSheet(`<h2>루틴</h2>${routineTabs('mine')}
+    <div class="rt-list">${db.routines.length ? db.routines.map((r) => { const m = routineMeta(r); return `
+      <div class="routine-row boxed">
+        <button class="grow rt-load" data-load="${r.id}"><b>${esc(r.name)}</b><span class="muted small">${m.n}종목 · ${m.sets}세트</span><span class="muted small ell">${esc(m.names) || '종목 없음'}</span></button>
+        <button class="btn plain sm" data-edit="${r.id}">편집</button>
+      </div>`; }).join('')
+      : '<p class="empty small">아직 저장한 루틴이 없어요.<br>새로 만들거나 오늘 한 운동을 그대로 저장해 보세요.</p>'}</div>
+    ${db.routines.length ? `<p class="muted small" style="margin:0 2px 10px">루틴을 누르면 ${dayWord()} 운동에 종목과 세트가 추가돼요.</p>` : ''}
+    <div class="grid2"><button class="btn plain" id="rtNew">＋ 새 루틴</button>
+    <button class="btn plain" id="rtToday" ${today.length ? '' : 'disabled'}>${dayWord()} 운동 저장</button></div>`, (s) => {
+    bindRoutineTabs(s);
+    s.onclick = (e) => {
+      if (e.target === s) return closeSheet();
+      const l = e.target.closest('[data-load]');
+      if (l) return loadRoutine(l.dataset.load);
+      const ed = e.target.closest('[data-edit]');
+      if (ed) return openRoutineEditor(ed.dataset.edit);
+      if (e.target.closest('#rtNew')) return openRoutineEditor(null);
+      if (e.target.closest('#rtToday') && today.length) return openRoutineEditor(null, entriesToItems(today));
+    };
+  });
+}
+
+const entriesToItems = (entries) => uniqItems(entries.filter((en) => exById(en.exId)).map((en) => ({ exId: en.exId, sets: en.sets.length })));
+
+/**
+ * 루틴 편집기. 이름 입력 중에도 포커스를 잃지 않도록 종목 목록만 다시 그림.
+ * 종목 추가는 같은 시트 안에서 선택 화면으로 전환했다가 돌아옴(편집 중인 내용 유지).
+ */
+function openRoutineEditor(id, presetItems = null, onDone = openRoutines) {
+  const orig = id ? db.routines.find((r) => r.id === id) : null;
+  const draft = { name: orig?.name ?? '', items: (orig?.items ?? presetItems ?? []).map((it) => ({ ...it })) };
+  const snapshot = JSON.stringify(draft);
+  const dirty = () => JSON.stringify(draft) !== snapshot;
+  const discardOk = () => !dirty() || confirm('저장하지 않은 변경이 있어요. 닫을까요?');
+
+  const itemsHtml = () => draft.items.length ? draft.items.map((it, k) => {
+    const ex = exById(it.exId);
+    const nm = esc(ex?.name || '삭제된 운동');
+    return `<div class="rt-item">
+      <div class="mv"><button data-mv="-1" data-k="${k}" aria-label="${nm} 위로" ${k === 0 ? 'disabled' : ''}>▲</button><button data-mv="1" data-k="${k}" aria-label="${nm} 아래로" ${k === draft.items.length - 1 ? 'disabled' : ''}>▼</button></div>
+      <span class="grow"><b>${ex ? nm : '(삭제된 운동)'}</b><span class="muted small">${esc(ex?.cat || '')} · ${ex ? `${ex.min}–${ex.max}회` : ''}</span></span>
+      <div class="stepper"><button data-step="-1" data-k="${k}" aria-label="${nm} 세트 줄이기" ${it.sets <= 1 ? 'disabled' : ''}>−</button><b aria-live="polite">${it.sets}<small>세트</small></b><button data-step="1" data-k="${k}" aria-label="${nm} 세트 늘리기" ${it.sets >= 10 ? 'disabled' : ''}>+</button></div>
+      <button class="icon-btn sm" data-rm="${k}" aria-label="${nm} 빼기">✕</button>
+    </div>`;
+  }).join('') : '<p class="empty small">아래 버튼으로 종목을 추가하세요</p>';
+
+  const showEditor = () => openSheet(`<h2>${orig ? '루틴 편집' : '새 루틴'}</h2>
+    <label class="f">루틴 이름<input id="rtName" maxlength="40" autocomplete="off" placeholder="예) 가슴 · 삼두 데이" value="${esc(draft.name)}"></label>
+    <div class="row between"><span class="f" style="margin:0">종목 · 세트</span><span class="muted small" id="rtSum"></span></div>
+    <div id="rtItems" class="rt-items"></div>
+    <button class="btn ghost block" id="rtAdd">＋ 종목 추가</button>
+    <div class="grid2" style="margin-top:10px">${orig ? '<button class="btn danger" id="rtDel">루틴 삭제</button>' : '<button class="btn plain" id="rtCancel">취소</button>'}<button class="btn" id="rtSave">저장</button></div>`, (s) => {
+    const drawItems = () => {
+      $('#rtItems', s).innerHTML = itemsHtml();
+      $('#rtSum', s).textContent = draft.items.length ? `${draft.items.length}종목 · ${draft.items.reduce((a, it) => a + it.sets, 0)}세트` : '';
+    };
+    drawItems();
+    $('#rtName', s).oninput = (e) => { draft.name = e.target.value; };
+    s.oncancel = (e) => { if (!discardOk()) e.preventDefault(); };
+    s.onclick = (e) => {
+      if (e.target === s) { if (discardOk()) closeSheet(); return; }
+      const b = e.target.closest('button');
+      if (!b || b.disabled) return;
+      const k = Number(b.dataset.k ?? b.dataset.rm);
+      if (b.dataset.step) { draft.items[k].sets = clampSets(draft.items[k].sets + Number(b.dataset.step)); return drawItems(); }
+      if (b.dataset.mv) { const j = k + Number(b.dataset.mv); [draft.items[k], draft.items[j]] = [draft.items[j], draft.items[k]]; return drawItems(); }
+      if (b.dataset.rm != null) { draft.items.splice(k, 1); return drawItems(); }
+      if (b.id === 'rtAdd') return showPicker();
+      if (b.id === 'rtCancel') { if (discardOk()) onDone(false); return; }
+      if (b.id === 'rtDel') {
+        if (!confirm(`'${orig.name}' 루틴을 삭제할까요?`)) return;
+        db.routines = db.routines.filter((r) => r !== orig); save(); toast('루틴을 삭제했어요'); return onDone(true);
+      }
+      if (b.id === 'rtSave') {
+        const name = draft.name.trim();
+        if (!name) { toast('루틴 이름을 입력하세요'); return $('#rtName', s).focus(); }
+        const items = uniqItems(draft.items.filter((it) => exById(it.exId)));
+        if (!items.length) return toast('종목을 하나 이상 추가하세요');
+        if (!orig && db.routines.length >= MAX_ROUTINES) return toast(`루틴은 최대 ${MAX_ROUTINES}개까지 저장할 수 있어요`);
+        if (orig) Object.assign(orig, { name: name.slice(0, 40), items });
+        else db.routines.push({ id: uid(), name: name.slice(0, 40), items });
+        save(); toast(`'${name}' 루틴을 저장했어요`);
+        return onDone(true);
+      }
+    };
+  });
+
+  let cat = '전체';
+  const showPicker = () => openSheet(`<h2>종목 추가</h2>
+    <input id="rpSearch" type="search" placeholder="운동 이름 검색" autocomplete="off">
+    <div class="chips" style="margin-top:8px">${['전체', ...CATEGORIES].map((c) => `<button class="chip" data-cat="${c}">${c}</button>`).join('')}</div>
+    <div class="scroll-list" id="rpList"></div>
+    <button class="btn block" id="rpDone" style="margin-top:10px"></button>`, (s) => {
+    const draw = () => {
+      const q = $('#rpSearch', s).value.trim().toLowerCase();
+      const has = new Set(draft.items.map((it) => it.exId));
+      $('#rpList', s).innerHTML = db.exercises.filter((e) => (cat === '전체' || e.cat === cat) && e.name.toLowerCase().includes(q))
+        .map((e) => `<button class="list-item ${has.has(e.id) ? 'picked' : ''}" data-pick="${e.id}" aria-pressed="${has.has(e.id)}"><span>${esc(e.name)}</span><span class="pick-mark">${has.has(e.id) ? '✓' : '＋'}</span></button>`).join('')
+        || '<p class="muted small">검색 결과가 없어요 · 새 운동은 운동 추가 화면에서 만들 수 있어요</p>';
+      s.querySelectorAll('[data-cat]').forEach((c) => c.classList.toggle('on', c.dataset.cat === cat));
+      $('#rpDone', s).textContent = `완료 · ${draft.items.length}종목`;
+    };
+    draw();
+    $('#rpSearch', s).oninput = draw;
+    s.oncancel = (e) => { e.preventDefault(); showEditor(); }; // 뒤로가기 = 편집기로 복귀 (초안 유지)
+    s.onclick = (e) => {
+      if (e.target === s) return showEditor();
+      const c = e.target.closest('[data-cat]');
+      if (c) { cat = c.dataset.cat; return draw(); }
+      const p = e.target.closest('[data-pick]');
+      if (p) {
+        const k = draft.items.findIndex((it) => it.exId === p.dataset.pick);
+        k >= 0 ? draft.items.splice(k, 1) : draft.items.push({ exId: p.dataset.pick, sets: 3 });
+        return draw();
+      }
+      if (e.target.closest('#rpDone')) showEditor();
+    };
+  });
+
+  showEditor();
 }
 
 function openAddExercise() {
@@ -720,6 +927,32 @@ $('#view').addEventListener('click', (e) => {
     case 'ex-menu': return openExerciseMenu(b.dataset.en);
     case 'split-pick': return openSplitPicker();
     case 'split-start': return startSplitDay(Number(b.dataset.day));
+    case 'routines': return openRoutines();
+    case 'routine-new': return openRoutineEditor(null, null, () => { closeSheet(); render(); });
+    case 'routine-load': return loadRoutine(b.dataset.id);
+    /* 선택 · 편집 모드 */
+    case 'edit-mode': ui.editing = true; ui.editKey = ui.date; ui.sel.clear(); render(); window.scrollTo(0, 0); return;
+    case 'edit-done': ui.editing = false; render(); return;
+    case 'move': {
+      const list = db.workouts[ui.date]; const k = list.indexOf(en); const j = k + Number(b.dataset.d);
+      if (k < 0 || j < 0 || j >= list.length) return;
+      [list[k], list[j]] = [list[j], list[k]]; save(); render(); return;
+    }
+    case 'sel-del': {
+      const list = db.workouts[ui.date] || [];
+      const picked = list.filter((x) => ui.sel.has(x.id));
+      if (!picked.length) return;
+      const doneSets = picked.reduce((a, x) => a + x.sets.filter((st) => st.done).length, 0);
+      if (!confirm(`선택한 ${picked.length}개 종목을 ${dayWord()} 기록에서 삭제할까요?${doneSets ? `\n완료한 ${doneSets}세트 기록도 함께 지워져요.` : ''}`)) return;
+      db.workouts[ui.date] = list.filter((x) => !ui.sel.has(x.id));
+      if (!db.workouts[ui.date].length) delete db.workouts[ui.date];
+      ui.sel.clear(); save(); render(); toast(`${picked.length}개 종목을 삭제했어요`); return;
+    }
+    case 'sel-routine': {
+      const picked = (db.workouts[ui.date] || []).filter((x) => ui.sel.has(x.id));
+      if (!picked.length) return;
+      return openRoutineEditor(null, entriesToItems(picked), (saved) => { if (saved) ui.editing = false; closeSheet(); render(); });
+    }
     case 'unit': {
       const ex = exById(en.exId);
       const to = entryUnit(en) === 'kg' ? 'lb' : 'kg';
@@ -760,7 +993,9 @@ $('#view').addEventListener('click', (e) => {
       const ex = exById(b.dataset.id);
       if (recordCount(ex.id)) return toast('기록이 있는 운동은 삭제할 수 없어요 (이름은 편집 가능)');
       if (!confirm(`${ex.name} 을(를) 삭제할까요?`)) return;
-      db.exercises = db.exercises.filter((x) => x.id !== ex.id); save(); render(); return;
+      db.exercises = db.exercises.filter((x) => x.id !== ex.id);
+      for (const r of db.routines) r.items = r.items.filter((it) => it.exId !== ex.id);
+      save(); render(); return;
     }
     case 'notify': return enableNotifications();
     case 'export': return exportBackup();
@@ -771,6 +1006,25 @@ $('#view').addEventListener('click', (e) => {
       db = freshDb(); save(true); render(); toast('초기화했어요'); return;
   }
 });
+
+// 선택 · 편집 모드 체크박스
+$('#view').addEventListener('change', (e) => {
+  const t = e.target;
+  if (t.id === 'selAll') ui.sel = new Set(t.checked ? (db.workouts[ui.date] || []).map((x) => x.id) : []);
+  else if (t.dataset.sel) t.checked ? ui.sel.add(t.dataset.sel) : ui.sel.delete(t.dataset.sel);
+  else return;
+  syncSelection();
+});
+/** 다시 그리지 않고 선택 상태만 갱신 (포커스 · 스크롤 유지) */
+function syncSelection() {
+  const n = ui.sel.size;
+  const total = (db.workouts[ui.date] || []).length;
+  document.querySelectorAll('#view [data-sel]').forEach((c) => { const on = ui.sel.has(c.dataset.sel); c.checked = on; c.closest('.sel-item').classList.toggle('on', on); });
+  const all = $('#selAll'); if (all) all.checked = n === total;
+  const cnt = $('#selCount'); if (cnt) cnt.textContent = `${n}개 선택됨`;
+  const del = $('[data-act="sel-del"]'); if (del) { del.disabled = !n; del.textContent = `🗑 삭제${n ? ` (${n})` : ''}`; }
+  const rt = $('[data-act="sel-routine"]'); if (rt) rt.disabled = !n;
+}
 
 $('#view').addEventListener('input', (e) => {
   const t = e.target;
@@ -1176,7 +1430,7 @@ function renderStats(view) {
   view.innerHTML = `
     <div class="section-title">최근 7일</div>
     <div class="summary">
-      <div class="stat"><b>${wDays.length}<small>일</small></b><span>근력 운동</span></div>
+      <div class="stat"><b>${wDays.length}<small>일</small></b><span>웨이트</span></div>
       <div class="stat"><b>${vol7 >= 10000 ? fmt(vol7 / 1000, 1) + '<small>k</small>' : fmt(vol7, 0)}</b><span>볼륨 (${u})</span></div>
       <div class="stat"><b>${fmt(card7.min, 0)}<small>분</small></b><span>유산소</span></div>
       <div class="stat"><b>${avg('p') == null ? '-' : fmt(avg('p'), 0) + '<small>g</small>'}</b><span>평균 단백질</span></div>
@@ -1242,7 +1496,7 @@ function renderSettings(view) {
       <input type="file" id="importFile" accept=".json,application/json,text/plain" hidden>
       <button class="btn danger block" data-act="reset" style="margin-top:6px">모든 데이터 초기화</button>
     </div>
-    <p class="muted small" style="text-align:center">오버로드 로그 v2 · 홈 화면에 추가하면 앱처럼 쓸 수 있어요</p>`;
+    <p class="muted small" style="text-align:center">오버로드 로그 v3 · 홈 화면에 추가하면 앱처럼 쓸 수 있어요</p>`;
 
   bindSeg(view, 'unit', (v) => { s.unit = unitOf(v); save(); toast(`기본 단위: ${s.unit}`); });
   view.querySelectorAll('[data-set]').forEach((inp) => {

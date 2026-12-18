@@ -1,7 +1,7 @@
 // 오프라인 지원: 네트워크 우선 → 느리거나(3초) 실패하면 캐시.
 // 앱이 작아서 매번 최신 파일을 받아도 부담이 없고, HTML/JS/CSS 버전이 섞이지 않음.
 // 앱 파일을 수정해 배포할 때는 CACHE 버전을 올리세요.
-const CACHE = 'overload-v4';
+const CACHE = 'overload-v5';
 const ASSETS = ['./', 'index.html', 'styles.css', 'app.js', 'manifest.webmanifest', 'icon.svg', 'icon-192.png', 'icon-512.png'];
 const TIMEOUT_MS = 3000;
 
